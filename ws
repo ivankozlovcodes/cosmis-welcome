@@ -6,7 +6,7 @@ Commands:
   ws activate <name>                  switch to named workspace
   ws move <name> [--follow] [--all]   move focused window to named workspace
   ws profile-save <name>              snapshot current layout
-  ws profile-load <name>              restore layout (running apps only)
+  ws profile-load <name>              restore layout, launching missing apps
   ws profile-list                     list saved profiles
   ws profile-show <name>              display profile contents
   ws profile-delete <name>            remove profile
@@ -16,6 +16,8 @@ import argparse
 import json
 import subprocess
 import sys
+import time
+from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
@@ -23,6 +25,15 @@ ROOT         = Path(__file__).resolve().parent
 CONFIG       = ROOT / "workspaces.toml"
 PROFILES_DIR = ROOT / "profiles"
 
+DESKTOP_DIRS = [
+    Path.home() / ".local/share/applications",
+    Path("/usr/share/applications"),
+    Path("/var/lib/flatpak/exports/share/applications"),
+    Path.home() / ".local/share/flatpak/exports/share/applications",
+]
+
+
+# ── Config / TOML ─────────────────────────────────────────────────────────────
 
 def load_config() -> dict:
     try:
@@ -32,7 +43,6 @@ def load_config() -> dict:
             import tomli as tomllib
         except ImportError:
             sys.exit("error: Python 3.11+ required (tomllib) or install tomli")
-
     with open(CONFIG, "rb") as f:
         return tomllib.load(f)
 
@@ -45,6 +55,8 @@ def load_toml(path: Path) -> dict:
     with open(path, "rb") as f:
         return tomllib.load(f)
 
+
+# ── cos-cli wrappers ───────────────────────────────────────────────────────────
 
 def cos_info() -> dict:
     result = subprocess.run(["cos-cli", "info", "--json"], capture_output=True, text=True)
@@ -63,8 +75,66 @@ def resolve_ws_index(info: dict, group: int, ui_name: str) -> int:
     sys.exit(f"error: workspace not found — group={group} ui_name={ui_name}")
 
 
+def find_running_matches(info: dict, app_id: str) -> list[dict]:
+    """Exact match first, then case-insensitive partial."""
+    exact = [a for a in info["apps"] if a["app_id"] == app_id]
+    if exact:
+        return exact
+    return [a for a in info["apps"] if app_id.lower() in a["app_id"].lower()]
+
+
+# ── Desktop entry detection ────────────────────────────────────────────────────
+
+def find_desktop_id(app_id: str) -> str:
+    """Find gtk-launch desktop ID for an app_id. Returns '' if not found.
+
+    Pass 1: basename match  (<app_id>.desktop, lowercased variant)
+    Pass 2: StartupWMClass= scan across all .desktop files
+    """
+    candidates = [f"{app_id}.desktop", f"{app_id.lower()}.desktop"]
+
+    for d in DESKTOP_DIRS:
+        for name in candidates:
+            if (d / name).exists():
+                return (d / name).stem
+
+    for d in DESKTOP_DIRS:
+        if not d.exists():
+            continue
+        for p in sorted(d.glob("*.desktop")):
+            try:
+                for line in p.read_text(errors="ignore").splitlines():
+                    if line.startswith("StartupWMClass="):
+                        wm_class = line.split("=", 1)[1].strip()
+                        if wm_class.lower() == app_id.lower():
+                            return p.stem
+            except OSError:
+                continue
+
+    return ""
+
+
+# ── Launch + wait ──────────────────────────────────────────────────────────────
+
+def launch_and_wait(launch_id: str, app_id: str, timeout: int = 30) -> list[dict]:
+    """gtk-launch <launch_id>, poll until app_id appears. Returns matches or []."""
+    subprocess.Popen(
+        ["gtk-launch", launch_id],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    for _ in range(timeout * 2):
+        time.sleep(0.5)
+        info = cos_info()
+        matches = find_running_matches(info, app_id)
+        if matches:
+            return matches
+    return []
+
+
+# ── Workspace helpers ──────────────────────────────────────────────────────────
+
 def ws_alias_for(config: dict, group: int, ui_name: str) -> str | None:
-    """Reverse lookup: (group, ui_name) → alias name from workspaces.toml."""
     for alias, ws in config["workspaces"].items():
         if ws["group"] == group and ws["ui_name"] == ui_name:
             return alias
@@ -78,6 +148,8 @@ def focused_app_index(info: dict) -> int:
     sys.exit("error: no focused window found")
 
 
+# ── Profile I/O ───────────────────────────────────────────────────────────────
+
 def profile_path(name: str) -> Path:
     return PROFILES_DIR / f"{name}.toml"
 
@@ -87,6 +159,7 @@ def write_profile(path: Path, entries: list[dict]) -> None:
     for e in entries:
         lines.append("[[apps]]\n")
         lines.append(f'app_id    = "{e["app_id"]}"\n')
+        lines.append(f'launch    = "{e.get("launch", "")}"\n')
         if e.get("workspace"):
             lines.append(f'workspace = "{e["workspace"]}"\n')
         lines.append(f'group     = {e["group"]}\n')
@@ -95,14 +168,6 @@ def write_profile(path: Path, entries: list[dict]) -> None:
         lines.append(f'states    = [{states_str}]\n')
         lines.append("\n")
     path.write_text("".join(lines))
-
-
-def find_running_matches(info: dict, app_id: str) -> list[dict]:
-    """Find running apps matching app_id: exact first, then case-insensitive partial."""
-    exact = [a for a in info["apps"] if a["app_id"] == app_id]
-    if exact:
-        return exact
-    return [a for a in info["apps"] if app_id.lower() in a["app_id"].lower()]
 
 
 # ── Commands ──────────────────────────────────────────────────────────────────
@@ -117,7 +182,6 @@ def cmd_activate(config: dict, name: str, **_):
     workspaces = config["workspaces"]
     if name not in workspaces:
         sys.exit(f"error: unknown workspace '{name}' — run: ws list")
-
     ws = workspaces[name]
     info = cos_info()
     idx = resolve_ws_index(info, ws["group"], ws["ui_name"])
@@ -131,7 +195,6 @@ def cmd_move(config: dict, name: str, follow: bool, all_windows: bool, **_):
     workspaces = config["workspaces"]
     if name not in workspaces:
         sys.exit(f"error: unknown workspace '{name}' — run: ws list")
-
     ws = workspaces[name]
     info = cos_info()
     ws_idx = resolve_ws_index(info, ws["group"], ws["ui_name"])
@@ -147,7 +210,6 @@ def cmd_move(config: dict, name: str, follow: bool, all_windows: bool, **_):
         subprocess.run(
             ["cos-cli", "move", "-i", str(t), "-w", str(ws_idx), "-g", str(ws["group"])]
         )
-
     if follow:
         subprocess.run(
             ["cos-cli", "ws-activate", "-w", str(ws_idx), "-g", str(ws["group"])]
@@ -164,8 +226,10 @@ def cmd_profile_save(config: dict, name: str, **_):
         group   = primary["group_index"]
         ui_name = primary["workspace"]
         alias   = ws_alias_for(config, group, ui_name)
+        launch  = find_desktop_id(app["app_id"])
         entries.append({
             "app_id":    app["app_id"],
+            "launch":    launch,
             "workspace": alias or "",
             "group":     group,
             "ui_name":   ui_name,
@@ -175,7 +239,11 @@ def cmd_profile_save(config: dict, name: str, **_):
     PROFILES_DIR.mkdir(exist_ok=True)
     path = profile_path(name)
     write_profile(path, entries)
-    print(f"Saved profile '{name}' ({len(entries)} apps) → {path}")
+    detected   = sum(1 for e in entries if e["launch"])
+    undetected = len(entries) - detected
+    note = f"  ({undetected} apps need manual launch= in profile)" if undetected else ""
+    print(f"Saved profile '{name}' ({len(entries)} apps, {detected} auto-launch){note}")
+    print(f"→ {path}")
 
 
 def cmd_profile_load(config: dict, name: str, **_):
@@ -183,32 +251,40 @@ def cmd_profile_load(config: dict, name: str, **_):
     if not path.exists():
         sys.exit(f"error: profile '{name}' not found — run: ws profile-list")
 
-    profile = load_toml(path)
-    info    = cos_info()
+    profile  = load_toml(path)
+    info     = cos_info()
     settable = {"fullscreen", "maximized", "minimized", "sticky"}
 
-    # Group profile entries by app_id to handle multiple windows of same app.
-    # Round-robin: profile entry N for app X → running instance N of app X.
-    from collections import defaultdict
     entries_by_id: dict[str, list] = defaultdict(list)
     for entry in profile.get("apps", []):
         entries_by_id[entry["app_id"]].append(entry)
 
-    running_by_id: dict[str, list] = defaultdict(list)
-    for app in info["apps"]:
-        running_by_id[app["app_id"]].append(app)
+    def running_map(current_info: dict) -> dict[str, list]:
+        m: dict[str, list] = defaultdict(list)
+        for app in current_info["apps"]:
+            m[app["app_id"]].append(app)
+        return m
 
     for app_id, entries in entries_by_id.items():
-        # find running instances: exact match first, then partial
-        running = running_by_id.get(app_id) or [
-            a for aid, apps in running_by_id.items()
+        rmap = running_map(info)
+        running = rmap.get(app_id) or [
+            a for aid, apps in rmap.items()
             if app_id.lower() in aid.lower()
             for a in apps
         ]
 
         if not running:
-            print(f"  skip: '{app_id}' not running")
-            continue
+            launch_id = entries[0].get("launch", "")
+            if launch_id:
+                print(f"  launching: {app_id} (gtk-launch {launch_id})...")
+                running = launch_and_wait(launch_id, app_id)
+                if not running:
+                    print(f"  warn: '{app_id}' didn't appear within 30s, skipping")
+                    continue
+                info = cos_info()  # refresh indices after new window appears
+            else:
+                print(f"  skip: '{app_id}' not running (set launch= in profile to auto-launch)")
+                continue
 
         for entry, app in zip(entries, running):
             alias = entry.get("workspace")
@@ -221,7 +297,6 @@ def cmd_profile_load(config: dict, name: str, **_):
                 ui_name = entry["ui_name"]
 
             ws_idx = resolve_ws_index(info, group, ui_name)
-
             subprocess.run(
                 ["cos-cli", "move", "-i", str(app["index"]),
                  "-w", str(ws_idx), "-g", str(group)],
@@ -243,9 +318,10 @@ def cmd_profile_list(**_):
         return
     print("Profiles:")
     for p in sorted(PROFILES_DIR.glob("*.toml")):
-        data = load_toml(p)
+        data   = load_toml(p)
         n_apps = len(data.get("apps", []))
-        print(f"  {p.stem:<20} {n_apps} apps  saved={data.get('saved_at', '?')}")
+        has_launch = sum(1 for a in data.get("apps", []) if a.get("launch"))
+        print(f"  {p.stem:<20} {n_apps} apps  {has_launch} auto-launch  saved={data.get('saved_at', '?')}")
 
 
 def cmd_profile_show(name: str, **_):
@@ -254,12 +330,13 @@ def cmd_profile_show(name: str, **_):
         sys.exit(f"error: profile '{name}' not found — run: ws profile-list")
     data = load_toml(path)
     print(f"Profile: {name}  (saved {data.get('saved_at', '?')})")
-    print(f"  {'app_id':<35} {'workspace':<12} states")
-    print(f"  {'-'*35} {'-'*12} ------")
+    print(f"  {'app_id':<35} {'workspace':<12} {'launch':<30} states")
+    print(f"  {'-'*35} {'-'*12} {'-'*30} ------")
     for app in data.get("apps", []):
         ws_label = app.get("workspace") or f"group={app['group']} ws={app['ui_name']}"
         states   = ", ".join(app.get("states", [])) or "—"
-        print(f"  {app['app_id']:<35} {ws_label:<12} {states}")
+        launch   = app.get("launch") or "(none)"
+        print(f"  {app['app_id']:<35} {ws_label:<12} {launch:<30} {states}")
 
 
 def cmd_profile_delete(name: str, **_):
@@ -290,7 +367,7 @@ def main():
     p_ps = sub.add_parser("profile-save", help="snapshot current layout")
     p_ps.add_argument("name")
 
-    p_pl = sub.add_parser("profile-load", help="restore layout")
+    p_pl = sub.add_parser("profile-load", help="restore layout, launching missing apps")
     p_pl.add_argument("name")
 
     sub.add_parser("profile-list", help="list saved profiles")
