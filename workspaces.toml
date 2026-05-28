@@ -1,0 +1,27 @@
+# Workspace name → (group_index, ui_workspace_name) mappings
+# group:   0 = HDMI-A-4, 1 = DP-3
+# ui_name: workspace number shown in COSMIC UI
+
+[workspaces.comms]
+group   = 0
+ui_name = "1"
+
+[workspaces.scratch]
+group   = 0
+ui_name = "2"
+
+[workspaces.media]
+group   = 0
+ui_name = "3"
+
+[workspaces.browser]
+group   = 1
+ui_name = "1"
+
+[workspaces.dev]
+group   = 1
+ui_name = "2"
+
+[workspaces.kitty]
+group   = 1
+ui_name = "3"
