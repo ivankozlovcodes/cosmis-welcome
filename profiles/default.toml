@@ -1,0 +1,50 @@
+saved_at = "2026-05-28T01:41:52"
+
+[[apps]]
+app_id    = "discord"
+launch    = "discord"
+workspace = "comms"
+group     = 0
+ui_name   = "1"
+states    = []
+
+[[apps]]
+app_id    = "kitty"
+launch    = "kitty"
+workspace = "scratch"
+group     = 0
+ui_name   = "2"
+states    = []
+
+[[apps]]
+app_id    = "kitty"
+launch    = "kitty"
+workspace = "kitty"
+group     = 1
+ui_name   = "3"
+states    = ["activated"]
+
+[[apps]]
+app_id    = "firefox"
+launch    = "firefox"
+workspace = "media"
+group     = 0
+ui_name   = "3"
+states    = []
+
+[[apps]]
+app_id    = "Godot"
+launch    = "org.godotengine.Godot3"
+workspace = "dev"
+group     = 1
+ui_name   = "2"
+states    = []
+
+[[apps]]
+app_id    = "Vivaldi-flatpak"
+launch    = "com.vivaldi.Vivaldi"
+workspace = "browser"
+group     = 1
+ui_name   = "1"
+states    = []
+
