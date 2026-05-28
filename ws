@@ -191,7 +191,7 @@ def cmd_activate(config: dict, name: str, **_):
     sys.exit(result.returncode)
 
 
-def cmd_move(config: dict, name: str, follow: bool, all_windows: bool, **_):
+def cmd_move(config: dict, name: str, follow: bool, all_windows: bool, app_index: int | None = None, **_):
     workspaces = config["workspaces"]
     if name not in workspaces:
         sys.exit(f"error: unknown workspace '{name}' — run: ws list")
@@ -200,11 +200,13 @@ def cmd_move(config: dict, name: str, follow: bool, all_windows: bool, **_):
     ws_idx = resolve_ws_index(info, ws["group"], ws["ui_name"])
 
     if all_windows:
-        app_idx = focused_app_index(info)
-        focused_app = next(a for a in info["apps"] if a["index"] == app_idx)
+        base_idx = app_index if app_index is not None else focused_app_index(info)
+        focused_app = next((a for a in info["apps"] if a["index"] == base_idx), None)
+        if not focused_app:
+            sys.exit(f"error: no app at index {base_idx}")
         targets = [a["index"] for a in info["apps"] if a["app_id"] == focused_app["app_id"]]
     else:
-        targets = [focused_app_index(info)]
+        targets = [app_index if app_index is not None else focused_app_index(info)]
 
     for t in targets:
         subprocess.run(
@@ -214,6 +216,46 @@ def cmd_move(config: dict, name: str, follow: bool, all_windows: bool, **_):
         subprocess.run(
             ["cos-cli", "ws-activate", "-w", str(ws_idx), "-g", str(ws["group"])]
         )
+
+
+KITTY_BIN = "/home/kozy/.local/kitty.app/bin/kitty"
+WS_PICKER_CLASS = "ws-picker"
+
+
+def cmd_pick(config: dict, **_):
+    """Toggle kitty+fzf picker to move the currently focused window."""
+    # Toggle: if picker already open, close it
+    check = subprocess.run(
+        ["pgrep", "-f", f"kitty --class {WS_PICKER_CLASS}"],
+        capture_output=True,
+    )
+    if check.returncode == 0:
+        subprocess.run(["pkill", "-f", f"kitty --class {WS_PICKER_CLASS}"])
+        return
+
+    info = cos_info()
+    idx  = focused_app_index(info)
+
+    names = list(config["workspaces"].keys())
+    ws_list = "\n".join(names)
+
+    inner = (
+        f"printf '{ws_list}\\n' | "
+        f"fzf --height=100% --prompt='move to → ' --no-info | "
+        f"read -l name; and test -n \"$name\"; and ws move --index {idx} $name"
+    )
+    subprocess.Popen(
+        [
+            KITTY_BIN,
+            "--class",    WS_PICKER_CLASS,
+            "-o", "remember_window_size=no",
+            "-o", "initial_window_width=400",
+            "-o", "initial_window_height=250",
+            "-o", "window_padding_width=8",
+            "fish", "-c", inner,
+        ],
+        start_new_session=True,
+    )
 
 
 def cmd_profile_save(config: dict, name: str, **_):
@@ -363,6 +405,10 @@ def main():
     p_mv.add_argument("--follow", action="store_true", help="also switch to that workspace")
     p_mv.add_argument("--all", dest="all_windows", action="store_true",
                       help="move all windows of same app_id")
+    p_mv.add_argument("--index", type=int, default=None, dest="app_index",
+                      help="move app at this index instead of focused window")
+
+    sub.add_parser("pick", help="kitty+fzf picker to move focused window")
 
     p_ps = sub.add_parser("profile-save", help="snapshot current layout")
     p_ps.add_argument("name")
@@ -384,12 +430,14 @@ def main():
         sys.exit(0)
 
     no_config_cmds = {"profile-list", "profile-show", "profile-delete"}
+
     config = {} if args.cmd in no_config_cmds else load_config()
 
     dispatch = {
         "list":           cmd_list,
         "activate":       cmd_activate,
         "move":           cmd_move,
+        "pick":           cmd_pick,
         "profile-save":   cmd_profile_save,
         "profile-load":   cmd_profile_load,
         "profile-list":   cmd_profile_list,
